@@ -92,6 +92,7 @@ function main(argv = process.argv.slice(2)) {
       case 'mcp': require('./mcp').runMcp(mem); return 0;
       default: console.error(`unknown command: ${cmd}\n`); console.log(HELP); return 2;
     }
+    mem.flushIndex();
     return 0;
   } catch (err) {
     console.error('error: ' + err.message);

@@ -1,6 +1,6 @@
 {
   "name": "seven-memory",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Local-first, zero-dependency long-term memory for AI agents: bi-temporal facts, hybrid Chinese/English search, consolidation (dream), CLI + MCP server.",
   "main": "src/index.js",
   "bin": {
@@ -10,7 +10,8 @@
   "scripts": {
     "test": "node --test test/*.test.js",
     "start": "node src/cli.js",
-    "mcp": "node src/mcp.js"
+    "mcp": "node src/mcp.js",
+    "bench": "node bench/benchmark.js"
   },
   "keywords": [
     "memory",
