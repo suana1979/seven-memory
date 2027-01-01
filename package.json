@@ -1,45 +1,39 @@
 {
   "name": "seven-memory",
-  "version": "1.0.0",
-  "description": "7 层记忆系统技能包，基于 Claude Code 7 层记忆架构和 Karpathy 个人知识库思路",
-  "main": "index.js",
+  "version": "2.0.0",
+  "description": "Local-first, zero-dependency long-term memory for AI agents: bi-temporal facts, hybrid Chinese/English search, consolidation (dream), CLI + MCP server.",
+  "main": "src/index.js",
   "bin": {
-    "seven-memory": "index.js",
-    "seven-memory-install": "install.js"
+    "seven-memory": "src/cli.js",
+    "seven-memory-mcp": "src/mcp.js"
   },
   "scripts": {
-    "init": "node init.js",
-    "test": "node test-automation.js",
-    "monitor": "node monitoring.js --run",
-    "optimize": "node performance-optimization.js",
-    "start": "node monitoring.js --service",
-    "postinstall": "node install.js"
+    "test": "node --test test/*.test.js",
+    "start": "node src/cli.js",
+    "mcp": "node src/mcp.js"
   },
   "keywords": [
     "memory",
     "ai",
     "agent",
-    "opencode",
+    "mcp",
     "openclaw",
-    "obsidian"
+    "opencode",
+    "long-term-memory"
   ],
   "author": "suana1979",
-  "maintainers": [
-    {
-      "name": "suana1979",
-      "email": "suana1979@example.com"
-    }
-  ],
   "license": "MIT",
-  "dependencies": {
-    "fs": "^0.0.1-security",
-    "path": "^0.12.7",
-    "os": "^0.1.2"
+  "engines": {
+    "node": ">=18"
   },
-  "devDependencies": {
-    "eslint": "^8.57.0",
-    "prettier": "^3.2.5"
-  },
+  "files": [
+    "src",
+    "docs",
+    "examples",
+    "README.md",
+    "LICENSE",
+    "SKILL.md"
+  ],
   "repository": {
     "type": "git",
     "url": "https://github.com/suana1979/seven-memory.git"
