@@ -131,3 +131,21 @@ test('cache picks up external appends; index follows updates', () => {
   assert.equal(mem.search('alpha').length, 0);
   assert.equal(mem.search('beta').length, 1);
 });
+
+test('search increments accessCount and sets lastAccessedAt', () => {
+  const mem = tmpMem();
+  const m = mem.remember({ content: 'access tracking test', kind: 'fact' }).memory;
+  // Initially accessCount should be 0 and lastAccessedAt should be null
+  assert.equal(mem.get(m.id).accessCount, 0);
+  assert.equal(mem.get(m.id).lastAccessedAt, null);
+  // Search should increment accessCount and set lastAccessedAt
+  mem.search('access tracking');
+  const after = mem.get(m.id);
+  assert.equal(after.accessCount, 1, 'accessCount should be incremented to 1');
+  assert.ok(after.lastAccessedAt, 'lastAccessedAt should be set to an ISO string');
+  // Search again should increment again
+  mem.search('access tracking');
+  const after2 = mem.get(m.id);
+  assert.equal(after2.accessCount, 2, 'accessCount should be incremented to 2 on second search');
+  assert.ok(after2.lastAccessedAt, 'lastAccessedAt should be updated on each search');
+});

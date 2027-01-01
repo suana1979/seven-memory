@@ -360,7 +360,10 @@ class SevenMemory {
 
   /** BM25 + importance + recency hybrid search. Chinese via segmenter+bigrams.
    *  Uses a lazily-built inverted index: only documents containing a query
-   *  token are scored. Scores are identical to the previous full-scan version. */
+   *  token are scored. Scores are identical to the previous full-scan version.
+   *
+   *  Side effect: this function intentionally increments each searched memory's
+   *  accessCount and sets lastAccessedAt to track usage. */
   search(query, { limit = 10, kind, status = 'active', asOf, minScore = 0 } = {}) {
     const qTokens = [...new Set(tokenize(query))];
     if (!qTokens.length) return [];
