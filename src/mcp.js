@@ -64,7 +64,7 @@ function handle(mem, msg) {
     switch (method) {
       case 'initialize':
         return reply({ protocolVersion: params?.protocolVersion || '2024-11-05',
-          capabilities: { tools: {} }, serverInfo: { name: 'seven-memory', version: '2.0.0' } });
+          capabilities: { tools: {} }, serverInfo: { name: 'seven-memory', version: '2.1.0' } });
       case 'notifications/initialized': return null;
       case 'ping': return reply({});
       case 'tools/list': return reply({ tools: TOOLS });

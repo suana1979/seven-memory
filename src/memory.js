@@ -34,16 +34,38 @@ function assertSafeId(id) {
 function detectSecret(text) { return SECRET_PATTERNS.some((re) => re.test(String(text))); }
 
 /** Tokenize mixed Chinese/English: Intl.Segmenter + CJK bigrams + ASCII words. */
+let _segmenter = null;
+function segmenter() {
+  if (_segmenter === null) {
+    try { _segmenter = new Intl.Segmenter('zh-CN', { granularity: 'word' }); }
+    catch { _segmenter = false; }
+  }
+  return _segmenter || null;
+}
+
+const _tokenCache = new Map(); // short strings (entities/tags) repeat across docs
 function tokenize(text) {
+  const raw = String(text || '');
+  if (raw.length <= 64) {
+    const hit = _tokenCache.get(raw);
+    if (hit) return hit;
+    const out = tokenizeUncached(raw);
+    if (_tokenCache.size >= 10000) _tokenCache.clear();
+    _tokenCache.set(raw, out);
+    return out;
+  }
+  return tokenizeUncached(raw);
+}
+function tokenizeUncached(text) {
   const s = String(text || '').toLowerCase();
   const tokens = [];
   for (const m of s.matchAll(/[a-z0-9][a-z0-9_.-]*/g)) tokens.push(m[0]);
   const cjk = s.replace(/[^\u4e00-\u9fff\u3400-\u4dbf]/g, ' ');
+  const seg = segmenter();
   for (const run of cjk.split(/\s+/)) {
     if (!run) continue;
-    if (typeof Intl !== 'undefined' && Intl.Segmenter) {
+    if (seg) {
       try {
-        const seg = new Intl.Segmenter('zh-CN', { granularity: 'word' });
         for (const part of seg.segment(run)) if (part.isWordLike && part.segment.length > 1) tokens.push(part.segment);
       } catch { /* fall through to bigrams */ }
     }
@@ -59,9 +81,17 @@ function atomicWrite(file, data) {
   const fd = fs.openSync(tmp, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   fs.renameSync(tmp, file);
 }
-function appendLine(file, obj) {
+function appendLine(file, obj, { fsync = true } = {}) {
   const fd = fs.openSync(file, 'a');
-  try { fs.writeSync(fd, JSON.stringify(obj) + '\n'); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  try { fs.writeSync(fd, JSON.stringify(obj) + '\n'); if (fsync) fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+function appendLines(file, objs) {
+  if (!objs.length) return;
+  const fd = fs.openSync(file, 'a');
+  try {
+    fs.writeSync(fd, objs.map((o) => JSON.stringify(o)).join('\n') + '\n');
+    fs.fsyncSync(fd);
+  } finally { fs.closeSync(fd); }
 }
 function readJsonl(file) {
   if (!fs.existsSync(file)) return [];
@@ -83,6 +113,11 @@ class SevenMemory {
       core: path.join(this.dir, 'core.md'),
       index: path.join(this.dir, 'MEMORY.md'),
     };
+    this._cache = null; // { size, mtimeMs, byId, byHash, bySlot } — invalidated by file stat
+    this._index = null; // inverted index — built lazily on first search
+    this._sortedCache = null;
+    this._indexWriteTimer = null;
+    this._lastIndexWrite = 0;
   }
 
   init() {
@@ -95,20 +130,131 @@ class SevenMemory {
     return { dir: this.dir, files: this.files };
   }
   _ensure() { if (!fs.existsSync(this.files.memories)) this.init(); }
-  _audit(action, detail) { try { appendLine(this.files.audit, { at: nowISO(), action, ...detail }); } catch { /* audit never breaks writes */ } }
+  _audit(action, detail) { try { appendLine(this.files.audit, { at: nowISO(), action, ...detail }, { fsync: false }); } catch { /* audit never breaks writes */ } }
 
-  /** Latest version of every memory, keyed by id. */
+  /**
+   * Latest version of every memory, keyed by id.
+   * Cached in memory; the cache is keyed on the file's size+mtime, so edits
+   * made by another process are picked up on the next call, while our own
+   * appends update the cache incrementally (no full re-parse per operation).
+   */
   _load() {
     this._ensure();
+    let st = null;
+    try { st = fs.statSync(this.files.memories); } catch { /* recreated by _ensure */ }
+    if (this._cache && st && this._cache.size === st.size && this._cache.mtimeMs === st.mtimeMs) {
+      return this._cache.byId;
+    }
     const byId = new Map();
     for (const row of readJsonl(this.files.memories)) {
       if (!row || !row.id) continue;
       const prev = byId.get(row.id);
       if (!prev || (row.version || 1) >= (prev.version || 1)) byId.set(row.id, row);
     }
+    const byHash = new Map(); const bySlot = new Map();
+    for (const m of byId.values()) {
+      if (m.status !== 'active') continue;
+      if (m.contentHash && !byHash.has(m.contentHash)) byHash.set(m.contentHash, m);
+      if (m.slot) {
+        if (!bySlot.has(m.slot)) bySlot.set(m.slot, new Set());
+        bySlot.get(m.slot).add(m.id);
+      }
+    }
+    this._cache = { size: st ? st.size : -1, mtimeMs: st ? st.mtimeMs : -1, byId, byHash, bySlot };
+    this._index = null; // derived from byId; rebuild lazily
+    this._sortedCache = null;
     return byId;
   }
-  _appendVersion(mem) { appendLine(this.files.memories, mem); }
+
+  _cacheApply(mem) {
+    const c = this._cache;
+    if (!c) return;
+    const prev = c.byId.get(mem.id);
+    if (prev && prev.status === 'active') {
+      if (prev.contentHash && c.byHash.get(prev.contentHash) === prev) c.byHash.delete(prev.contentHash);
+      if (prev.slot && c.bySlot.has(prev.slot)) c.bySlot.get(prev.slot).delete(prev.id);
+    }
+    c.byId.set(mem.id, mem);
+    if (mem.status === 'active') {
+      if (mem.contentHash && !c.byHash.has(mem.contentHash)) c.byHash.set(mem.contentHash, mem);
+      if (mem.slot) {
+        if (!c.bySlot.has(mem.slot)) c.bySlot.set(mem.slot, new Set());
+        c.bySlot.get(mem.slot).add(mem.id);
+      }
+    }
+    if (this._index) this._indexDoc(mem);
+    this._sortedCache = null;
+  }
+  _cacheRefreshStat() {
+    if (!this._cache) return;
+    try {
+      const st = fs.statSync(this.files.memories);
+      this._cache.size = st.size; this._cache.mtimeMs = st.mtimeMs;
+    } catch { this._cache = null; this._index = null; this._sortedCache = null; }
+  }
+  _appendVersion(mem) {
+    appendLine(this.files.memories, mem);
+    this._cacheApply(mem);
+    this._cacheRefreshStat();
+  }
+  _appendVersions(mems) {
+    appendLines(this.files.memories, mems);
+    for (const m of mems) this._cacheApply(m);
+    this._cacheRefreshStat();
+  }
+
+  /** Weighted tokens for one memory (content x1, entities/tags x3, spo x2). */
+  _docTokens(m) {
+    const weighted = [];
+    const push = (text, w) => { const t = tokenize(text); for (let i = 0; i < w; i++) weighted.push(...t); };
+    push(m.content, 1); push((m.entities || []).join(' '), 3); push((m.tags || []).join(' '), 3);
+    push([m.subject, m.predicate, m.object].filter(Boolean).join(' '), 2);
+    return weighted;
+  }
+  _indexDoc(m) {
+    const idx = this._index;
+    this._unindexDoc(m.id);
+    const tf = new Map();
+    for (const t of this._docTokens(m)) tf.set(t, (tf.get(t) || 0) + 1);
+    let len = 0; for (const v of tf.values()) len += v;
+    idx.docTf.set(m.id, tf);
+    idx.docLen.set(m.id, len);
+    idx.docMeta.set(m.id, { status: m.status, kind: m.kind, importance: m.importance ?? 0.5,
+      ts: Date.parse(m.updatedAt || m.createdAt) || 0, validAt: m.validAt, invalidAt: m.invalidAt });
+    const active = m.status === 'active';
+    if (active) { idx.activeCount++; idx.activeLen += len; }
+    for (const [t, f] of tf) {
+      if (!idx.postings.has(t)) idx.postings.set(t, new Map());
+      idx.postings.get(t).set(m.id, f);
+      if (active) idx.dfActive.set(t, (idx.dfActive.get(t) || 0) + 1);
+    }
+  }
+  _unindexDoc(id) {
+    const idx = this._index;
+    const tf = idx.docTf.get(id);
+    if (!tf) return;
+    const meta = idx.docMeta.get(id);
+    const active = meta && meta.status === 'active';
+    if (active) { idx.activeCount--; idx.activeLen -= idx.docLen.get(id) || 0; }
+    for (const t of tf.keys()) {
+      const p = idx.postings.get(t);
+      if (p) { p.delete(id); if (!p.size) idx.postings.delete(t); }
+      if (active) {
+        const d = (idx.dfActive.get(t) || 1) - 1;
+        if (d <= 0) idx.dfActive.delete(t); else idx.dfActive.set(t, d);
+      }
+    }
+    idx.docTf.delete(id);
+    idx.docLen.delete(id);
+    idx.docMeta.delete(id);
+  }
+  _ensureIndex(byId) {
+    if (this._index) return this._index;
+    this._index = { postings: new Map(), docLen: new Map(), docTf: new Map(), docMeta: new Map(),
+      dfActive: new Map(), activeCount: 0, activeLen: 0 };
+    for (const m of byId.values()) this._indexDoc(m);
+    return this._index;
+  }
 
   remember(input = {}) {
     this._ensure();
@@ -122,11 +268,10 @@ class SevenMemory {
     const slot = input.slot || (input.subject && input.predicate ? `${input.subject}::${input.predicate}` : null);
     const hash = contentHash(content, kind, slot);
     const byId = this._load();
-    // Idempotent dedup: same normalized content+kind+slot already active.
-    for (const m of byId.values()) {
-      if (m.status === 'active' && m.contentHash === hash) {
-        return { memory: m, deduped: true, superseded: [] };
-      }
+    // Idempotent dedup: same normalized content+kind already active (hash index).
+    const dup = this._cache.byHash.get(hash);
+    if (dup && dup.status === 'active') {
+      return { memory: dup, deduped: true, superseded: [] };
     }
     const at = nowISO();
     const mem = {
@@ -142,8 +287,9 @@ class SevenMemory {
     // Conflict: same slot (or subject+predicate) with different content -> supersede old, keep trace.
     const superseded = [];
     if (slot) {
-      for (const m of byId.values()) {
-        if (m.status === 'active' && m.slot === slot && m.contentHash !== hash) {
+      for (const id of [...(this._cache.bySlot.get(slot) || [])]) {
+        const m = byId.get(id);
+        if (m && m.status === 'active' && m.slot === slot && m.contentHash !== hash) {
           const closed = { ...m, version: (m.version || 1) + 1, status: 'superseded',
             invalidAt: mem.validAt, expiredAt: at, updatedAt: at, supersededBy: mem.id };
           this._appendVersion(closed);
@@ -164,11 +310,15 @@ class SevenMemory {
   }
 
   list({ kind, status = 'active', tag, limit = 50, offset = 0 } = {}) {
-    let rows = [...this._load().values()];
+    const byId = this._load();
+    if (!this._sortedCache) {
+      this._sortedCache = [...byId.values()]
+        .sort((a, b) => b.importance - a.importance || String(b.updatedAt).localeCompare(String(a.updatedAt)));
+    }
+    let rows = this._sortedCache;
     if (status !== 'all') rows = rows.filter((m) => m.status === status);
     if (kind) rows = rows.filter((m) => m.kind === kind);
     if (tag) rows = rows.filter((m) => (m.tags || []).includes(tag));
-    rows.sort((a, b) => b.importance - a.importance || String(b.updatedAt).localeCompare(String(a.updatedAt)));
     return rows.slice(offset, offset + limit);
   }
 
@@ -202,55 +352,86 @@ class SevenMemory {
     if (dryRun) return { deleted: false, dryRun: true, memory: cur };
     const rows = readJsonl(this.files.memories).filter((r) => r.id !== id);
     atomicWrite(this.files.memories, rows.map((r) => JSON.stringify(r)).join('\n') + (rows.length ? '\n' : ''));
+    this._cache = null; this._index = null; this._sortedCache = null;
     this._audit('forget', { id });
     this._writeIndex();
     return { deleted: true, id };
   }
 
-  /** BM25 + importance + recency hybrid search. Chinese via segmenter+bigrams. */
+  /** BM25 + importance + recency hybrid search. Chinese via segmenter+bigrams.
+   *  Uses a lazily-built inverted index: only documents containing a query
+   *  token are scored. Scores are identical to the previous full-scan version. */
   search(query, { limit = 10, kind, status = 'active', asOf, minScore = 0 } = {}) {
     const qTokens = [...new Set(tokenize(query))];
     if (!qTokens.length) return [];
-    let docs = [...this._load().values()];
-    if (asOf) {
-      docs = docs.filter((m) => m.validAt <= asOf && (!m.invalidAt || m.invalidAt > asOf));
-    } else if (status !== 'all') {
-      docs = docs.filter((m) => m.status === status);
-    }
-    if (kind) docs = docs.filter((m) => m.kind === kind);
-    const docTokens = docs.map((m) => {
-      const weighted = [];
-      const push = (text, w) => { const t = tokenize(text); for (let i = 0; i < w; i++) weighted.push(...t); };
-      push(m.content, 1); push((m.entities || []).join(' '), 3); push((m.tags || []).join(' '), 3);
-      push([m.subject, m.predicate, m.object].filter(Boolean).join(' '), 2);
-      return weighted;
-    });
-    const N = docs.length || 1;
-    const avgLen = docTokens.reduce((a, t) => a + t.length, 0) / N || 1;
+    const byId = this._load();
+    const idx = this._ensureIndex(byId);
+    const passes = (m) => {
+      if (asOf) { if (!(m.validAt <= asOf && (!m.invalidAt || m.invalidAt > asOf))) return false; }
+      else if (status !== 'all' && m.status !== status) return false;
+      if (kind && m.kind !== kind) return false;
+      return true;
+    };
+    const fastPath = !asOf && status === 'active' && !kind;
+    let N, avgLen;
     const df = new Map();
-    for (const t of qTokens) df.set(t, docTokens.filter((d) => d.includes(t)).length);
+    const candidates = new Set();
+    if (fastPath) {
+      N = idx.activeCount || 1;
+      avgLen = idx.activeLen / N || 1;
+      for (const t of qTokens) {
+        df.set(t, idx.dfActive.get(t) || 0);
+        const posting = idx.postings.get(t);
+        if (posting) for (const id of posting.keys()) {
+          const meta = idx.docMeta.get(id);
+          if (meta && meta.status === 'active') candidates.add(id);
+        }
+      }
+    } else {
+      let lenSum = 0; N = 0;
+      for (const m of byId.values()) {
+        if (!passes(m)) continue;
+        N++; lenSum += idx.docLen.get(m.id) || 0;
+      }
+      N = N || 1;
+      avgLen = lenSum / N || 1;
+      for (const t of qTokens) {
+        const posting = idx.postings.get(t);
+        let count = 0;
+        if (posting) {
+          for (const id of posting.keys()) {
+            const m = byId.get(id);
+            if (m && passes(m)) { count++; candidates.add(id); }
+          }
+        }
+        df.set(t, count);
+      }
+    }
     const k1 = 1.5, b = 0.75, now = Date.now();
-    const scored = docs.map((m, i) => {
-      const toks = docTokens[i];
-      const tf = new Map(); for (const t of toks) tf.set(t, (tf.get(t) || 0) + 1);
+    const scored = [];
+    for (const id of candidates) {
+      const m = byId.get(id);
+      const tf = idx.docTf.get(id);
+      const docLen = idx.docLen.get(id) || 0;
       let bm25 = 0;
       for (const t of qTokens) {
         const f = tf.get(t) || 0; if (!f) continue;
         const idf = Math.log(1 + (N - df.get(t) + 0.5) / (df.get(t) + 0.5));
-        bm25 += idf * (f * (k1 + 1)) / (f + k1 * (1 - b + b * toks.length / avgLen));
+        bm25 += idf * (f * (k1 + 1)) / (f + k1 * (1 - b + b * docLen / avgLen));
       }
-      if (bm25 <= 0) return null;
-      const ageDays = Math.max(0, (now - Date.parse(m.updatedAt || m.createdAt)) / 86400000);
-      const recency = Math.exp(-ageDays / 180); // slow decay, ranking only, never deletes
+      if (bm25 <= 0) continue;
+      const meta = idx.docMeta.get(id);
+      const ageDays = Math.max(0, (now - (meta ? meta.ts : 0)) / 86400000);
+      const recency = Math.exp(-ageDays / 180);
       const score = bm25 * (0.7 + 0.6 * (m.importance ?? 0.5)) * (0.85 + 0.3 * recency);
-      return { memory: m, score: Number(score.toFixed(4)), bm25: Number(bm25.toFixed(4)) };
-    }).filter(Boolean).filter((r) => r.score >= minScore);
+      if (score >= minScore) {
+        scored.push({ memory: m, score: Number(score.toFixed(4)), bm25: Number(bm25.toFixed(4)) });
+      }
+    }
     scored.sort((a, b2) => b2.score - a.score);
     const top = scored.slice(0, limit);
-    for (const r of top) { // access stats, persisted as a new version
-      const m = r.memory;
-      this._appendVersion({ ...m, version: (m.version || 1) + 1, accessCount: (m.accessCount || 0) + 1, lastAccessedAt: nowISO() });
-    }
+    this._appendVersions(top.map((r) => ({ ...r.memory, version: (r.memory.version || 1) + 1,
+      accessCount: (r.memory.accessCount || 0) + 1, lastAccessedAt: nowISO() })));
     return top;
   }
 
@@ -299,9 +480,8 @@ class SevenMemory {
         source: { type: 'consolidation', episodeId: e.episodeId } });
       if (!r.deduped) report.memories.push(r.memory.id);
     }
-    for (const m of toArchive) {
-      this._appendVersion({ ...m, version: (m.version || 1) + 1, status: 'archived', updatedAt: nowISO() });
-    }
+    this._appendVersions(toArchive.map((m) => ({ ...m, version: (m.version || 1) + 1,
+      status: 'archived', updatedAt: nowISO() })));
     const done = episodes.map((e) => ({ ...e, consolidated: true }));
     atomicWrite(this.files.episodes, done.map((e) => JSON.stringify(e)).join('\n') + (done.length ? '\n' : ''));
     this._audit('consolidate', { extracted: report.extracted, archived: report.archived });
@@ -367,10 +547,39 @@ class SevenMemory {
     return { added, skipped };
   }
 
+  /** Force a pending MEMORY.md index write (CLI calls this before exit). */
+  flushIndex() {
+    if (this._indexWriteTimer) { clearTimeout(this._indexWriteTimer); this._indexWriteTimer = null; }
+    this._writeIndexNow();
+  }
   _writeIndex() {
+    const now = Date.now();
+    if (now - this._lastIndexWrite < 1000) {
+      if (!this._indexWriteTimer) {
+        this._indexWriteTimer = setTimeout(() => {
+          this._indexWriteTimer = null; this._writeIndexNow();
+        }, 1000 - (now - this._lastIndexWrite));
+        if (this._indexWriteTimer.unref) this._indexWriteTimer.unref();
+      }
+      return;
+    }
+    this._writeIndexNow();
+  }
+  _writeIndexNow() {
+    this._lastIndexWrite = Date.now();
     try {
-      const rows = [...this._load().values()].filter((m) => m.status === 'active')
-        .sort((a, b) => b.importance - a.importance).slice(0, 200);
+      const top = [];
+      let threshold = -Infinity;
+      for (const m of this._load().values()) {
+        if (m.status !== 'active' || m.importance < threshold) continue;
+        top.push(m);
+        if (top.length >= 400) {
+          top.sort((a, b) => b.importance - a.importance);
+          top.length = 200;
+          threshold = top[top.length - 1].importance;
+        }
+      }
+      const rows = top.sort((a, b) => b.importance - a.importance).slice(0, 200);
       const lines = ['# MEMORY', '', `> seven-memory index, generated ${nowISO()}. Edit memories via CLI/MCP, not here.`, ''];
       for (const m of rows) lines.push(`- [${m.kind}] ${m.content}  <!-- ${m.id} imp=${m.importance} -->`);
       atomicWrite(this.files.index, lines.join('\n') + '\n');

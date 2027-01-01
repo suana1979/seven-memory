@@ -114,3 +114,20 @@ test('MCP handle: initialize, tools/list, tools/call search', () => {
     params: { name: 'memory_search', arguments: { query: 'MCP 记忆' } } });
   assert.match(found.result.content[0].text, /MCP 写入的记忆/);
 });
+
+test('cache picks up external appends; index follows updates', () => {
+  const mem = tmpMem();
+  mem.remember({ content: '缓存测试记忆 alpha', kind: 'fact' });
+  assert.equal(mem.search('alpha').length, 1);
+  const ext = { id: 'mem_external01', version: 1, kind: 'fact', content: '外部写入 xyzzy',
+    entities: [], tags: [], importance: 0.5, status: 'active', slot: null,
+    validAt: '2026-01-01T00:00:00Z', invalidAt: null, createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z', contentHash: 'external-hash' };
+  fs.appendFileSync(mem.files.memories, JSON.stringify(ext) + '\n');
+  assert.equal(mem.search('xyzzy').length, 1);
+  assert.equal(mem.stats().total, 2);
+  const m = mem.list({ kind: 'fact' }).find((r) => r.content.includes('alpha'));
+  mem.update(m.id, { content: '缓存测试记忆 beta' });
+  assert.equal(mem.search('alpha').length, 0);
+  assert.equal(mem.search('beta').length, 1);
+});
