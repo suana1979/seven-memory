@@ -50,3 +50,5 @@ coverage/
 
 # OpenCode specific
 .opencode/data/
+# seven-memory store (personal data)
+.seven-memory/
